@@ -54,7 +54,7 @@ API Key 保存在 `chrome.storage.local`，不会同步到其它设备。
 2. 打开 `chrome://extensions/` 或 Edge 扩展管理页。
 3. 开启“开发者模式”。
 4. 选择“加载已解压的扩展程序”。
-5. 选择解压后的 `Subtitle Translate` 文件夹。
+5. 选择解压后的仓库文件夹。
 
 ## 文件结构
 
