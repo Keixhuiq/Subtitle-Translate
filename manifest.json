@@ -1,14 +1,19 @@
 {
   "manifest_version": 3,
-  "name": "Subtitle Translate",
-  "version": "3.7",
-  "description": "使用AI大模型预翻译Netflix字幕，零延迟双语显示。支持OpenAI兼容端点。",
+  "name": "AI Subtitle Translator",
+  "version": "3.8",
+  "description": "AI 大模型全量预翻译与全自绘双语字幕，支持 Netflix、Crunchyroll、ABEMA、本地字幕导入及原文/译文/双语导出。Netflix 跟随原字幕仅作为旧版兼容模式。",
   "permissions": [
     "storage"
   ],
   "host_permissions": [
     "*://*.netflix.com/*",
     "*://*.nflxvideo.net/*",
+    "*://*.crunchyroll.com/*",
+    "*://*.crunchyrollcdn.com/*",
+    "*://licensing.bitmovin.com/*",
+    "*://*.abema.tv/*",
+    "*://vod-abematv.akamaized.net/*",
     "*://api.openai.com/*",
     "*://api.anthropic.com/*",
     "*://generativelanguage.googleapis.com/*",
@@ -32,7 +37,29 @@
     },
     {
       "matches": ["*://*.netflix.com/*"],
-      "js": ["bridge.js"],
+      "js": ["subtitle-file-utils.js", "bridge.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://*.crunchyroll.com/*"],
+      "js": ["crunchyroll-translator-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["*://*.crunchyroll.com/*"],
+      "js": ["subtitle-file-utils.js", "crunchyroll-translator.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://*.abema.tv/*"],
+      "js": ["abema-translator-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["*://*.abema.tv/*"],
+      "js": ["subtitle-file-utils.js", "abema-translator.js"],
       "run_at": "document_start"
     }
   ]

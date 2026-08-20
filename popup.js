@@ -1,4 +1,4 @@
-// popup.js v2.5
+// popup.js v3.8
 // 新增：
 // 1. OpenAI 兼容端点：可自定义 Endpoint（中转站 / one-api / vLLM / Ollama 等），
 //    自定义域名通过 optional_host_permissions 动态授权（必须在 popup 的用户手势里
@@ -39,12 +39,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     subPosition: $('subPosition'),
     positionValue: $('positionValue'),
     contextWindow: $('contextWindow'),
-    contextValue: $('contextValue')
+    contextValue: $('contextValue'),
+    subtitleFontSize: $('subtitleFontSize'),
+    fontSizeValue: $('fontSizeValue'),
+    modeCurrent: $('modeCurrent'),
+    legacyModeDetails: $('legacyModeDetails'),
+    subtitleFileInput: $('subtitleFileInput'),
+    importSubtitleBtn: $('importSubtitleBtn'),
+    clearSubtitleBtn: $('clearSubtitleBtn'),
+    subtitleOffset: $('subtitleOffset'),
+    offsetValue: $('offsetValue'),
+    exportKind: $('exportKind'),
+    downloadSubtitleBtn: $('downloadSubtitleBtn'),
+    subtitleFileStatus: $('subtitleFileStatus')
   };
 
   // 内存中的 per-provider 数据
   let apiKeys = {};
   let customModels = {};
+  let currentSubtitleStatus = null;
 
   function currentProvider() {
     return elements.apiProvider.value;
@@ -86,7 +99,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     elements.contextValue.textContent = elements.contextWindow.value;
   });
 
+  elements.subtitleFontSize.addEventListener('input', () => {
+    elements.fontSizeValue.textContent = elements.subtitleFontSize.value;
+  });
+
+  function refreshModeSummary() {
+    const legacy = elements.displayMode.value === 'below';
+    elements.modeCurrent.textContent = legacy
+      ? 'Netflix 旧版兼容模式（译文跟随原字幕）'
+      : '全自绘双语（推荐）';
+    elements.legacyModeDetails.open = legacy;
+  }
+
   elements.apiProvider.addEventListener('change', refreshProviderFields);
+  elements.displayMode.addEventListener('change', refreshModeSummary);
 
   function gatherSettings() {
     return {
@@ -98,9 +124,173 @@ document.addEventListener('DOMContentLoaded', async () => {
       displayMode: elements.displayMode.value,
       targetLang: elements.targetLang.value,
       subPosition: parseInt(elements.subPosition.value, 10),
-      contextWindow: parseInt(elements.contextWindow.value, 10)
+      contextWindow: parseInt(elements.contextWindow.value, 10),
+      subtitleFontSize: parseInt(elements.subtitleFontSize.value, 10)
     };
   }
+
+  function isSupportedPlayerUrl(value) {
+    try {
+      const hostname = new URL(String(value || '')).hostname.toLowerCase();
+      return hostname === 'netflix.com' ||
+        hostname.endsWith('.netflix.com') ||
+        hostname === 'crunchyroll.com' ||
+        hostname.endsWith('.crunchyroll.com') ||
+        hostname === 'abema.tv' ||
+        hostname.endsWith('.abema.tv');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function activeTab() {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const active = tabs[0] || null;
+    if (active && isSupportedPlayerUrl(active.url)) return active;
+    // popup.html 也可作为独立标签页打开，便于调试或持续查看翻译进度。
+    // 此时回退到同一窗口最近访问的受支持播放页。
+    if (active && String(active.url || '').startsWith(chrome.runtime.getURL(''))) {
+      const candidates = await chrome.tabs.query({ currentWindow: true });
+      return candidates
+        .filter((tab) => isSupportedPlayerUrl(tab.url))
+        .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0] || null;
+    }
+    return active;
+  }
+
+  async function sendToPlayer(message) {
+    const tab = await activeTab();
+    if (!tab || !tab.id) throw new Error('没有活动播放页');
+    return chrome.tabs.sendMessage(tab.id, message);
+  }
+
+  function decodeSubtitleBuffer(buffer) {
+    const bytes = new Uint8Array(buffer);
+    if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    if (bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return new TextDecoder('utf-8').decode(bytes.subarray(3));
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  function setFileUi(status) {
+    currentSubtitleStatus = status || null;
+    const supported = !!status?.supported;
+    const hasTrack = supported && !!status.hasTrack;
+    const manual = hasTrack && !!status.manual;
+    elements.importSubtitleBtn.disabled = !supported;
+    elements.clearSubtitleBtn.disabled = !manual;
+    elements.subtitleOffset.disabled = !manual;
+    elements.exportKind.disabled = !hasTrack;
+    elements.downloadSubtitleBtn.disabled = !hasTrack;
+    if (!supported) {
+      elements.subtitleFileStatus.textContent = '请在 Netflix、Crunchyroll 或 ABEMA 播放页使用。';
+      return;
+    }
+    const offset = Number(status.offset || 0);
+    elements.subtitleOffset.value = String(offset);
+    elements.offsetValue.textContent = offset.toFixed(1);
+   if (!hasTrack) {
+      elements.subtitleFileStatus.textContent = status.error
+        ? `${status.platform}: ${status.error}`
+        : `${status.platform}: 正在等待完整字幕轨道。`;
+     return;
+   }
+    const progress = Number.isFinite(status.translated) && Number.isFinite(status.total)
+      ? `，已翻译 ${status.translated}/${status.total}` : '';
+    const origin = manual ? `本地：${status.fileName || '字幕文件'}` : '网站字幕';
+    const disabledHint = status.enabled ? '' : ' · 翻译开关未开启';
+    const exportHint = status.translated < status.total ? ' · 双语/译文需等待全部翻译完成' : '';
+    elements.subtitleFileStatus.textContent = `${status.platform} · ${origin} · ${status.format || '未知格式'} · ${status.cueCount || 0} 条${progress}${disabledHint}${exportHint}`;
+    const originalOption = elements.exportKind.querySelector('option[value="original"]');
+    if (originalOption) originalOption.disabled = !status.canExportOriginal;
+    if (!status.canExportOriginal && elements.exportKind.value === 'original') elements.exportKind.value = 'bilingual';
+    refreshDownloadAvailability();
+  }
+
+  function refreshDownloadAvailability() {
+    const status = currentSubtitleStatus;
+    const hasTrack = !!status?.hasTrack;
+    const kind = elements.exportKind.value;
+    const needsCompleteTranslation = kind === 'translated' || kind === 'bilingual';
+    const translationComplete = hasTrack && status.total > 0 && status.translated >= status.total;
+    elements.downloadSubtitleBtn.disabled = !hasTrack || (needsCompleteTranslation && !translationComplete);
+    elements.downloadSubtitleBtn.title = needsCompleteTranslation && !translationComplete
+      ? `请等待全部翻译完成（${status?.translated || 0}/${status?.total || 0}）`
+      : '';
+  }
+
+  async function refreshSubtitleStatus() {
+    try {
+      const response = await sendToPlayer({ action: 'subtitleFileStatus' });
+      setFileUi(response);
+    } catch (e) {
+      setFileUi(null);
+    }
+  }
+
+  elements.importSubtitleBtn.addEventListener('click', () => elements.subtitleFileInput.click());
+  elements.subtitleFileInput.addEventListener('change', async () => {
+    const file = elements.subtitleFileInput.files && elements.subtitleFileInput.files[0];
+    elements.subtitleFileInput.value = '';
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      elements.subtitleFileStatus.textContent = '文件超过 10 MB，未导入。';
+      return;
+    }
+    elements.subtitleFileStatus.textContent = '正在解析并载入字幕...';
+    try {
+      const text = decodeSubtitleBuffer(await file.arrayBuffer());
+      const response = await sendToPlayer({ action: 'subtitleFileImport', fileName: file.name, text });
+      if (!response?.ok) throw new Error(response?.error || '字幕导入失败');
+      setFileUi(response.status);
+    } catch (e) {
+      elements.subtitleFileStatus.textContent = `导入失败：${e.message}`;
+    }
+  });
+
+  elements.subtitleOffset.addEventListener('input', () => {
+    elements.offsetValue.textContent = Number(elements.subtitleOffset.value).toFixed(1);
+  });
+  elements.subtitleOffset.addEventListener('change', async () => {
+    try {
+      const response = await sendToPlayer({
+        action: 'subtitleFileSetOffset',
+        offset: Number(elements.subtitleOffset.value)
+      });
+      if (!response?.ok) throw new Error(response?.error || '偏移设置失败');
+      setFileUi(response.status);
+    } catch (e) {
+      elements.subtitleFileStatus.textContent = `设置失败：${e.message}`;
+    }
+  });
+
+  elements.clearSubtitleBtn.addEventListener('click', async () => {
+    try {
+      const response = await sendToPlayer({ action: 'subtitleFileClear' });
+      if (!response?.ok) throw new Error(response?.error || '恢复失败');
+      setFileUi(response.status);
+    } catch (e) {
+      elements.subtitleFileStatus.textContent = `恢复失败：${e.message}`;
+    }
+  });
+
+  elements.downloadSubtitleBtn.addEventListener('click', async () => {
+    try {
+      const response = await sendToPlayer({ action: 'subtitleFileExport', kind: elements.exportKind.value });
+      if (!response?.ok) throw new Error(response?.error || '字幕导出失败');
+      const blob = new Blob([response.text], { type: response.mime || 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = response.fileName || 'subtitle.srt';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      elements.subtitleFileStatus.textContent = `已生成 ${link.download}`;
+    } catch (e) {
+      elements.subtitleFileStatus.textContent = `下载失败：${e.message}`;
+    }
+  });
+  elements.exportKind.addEventListener('change', refreshDownloadAvailability);
 
   // ===== 测试连接（含自定义端点动态授权） =====
   elements.testBtn.addEventListener('click', async () => {
@@ -153,7 +343,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ===== 加载设置（含 sync → local 迁移） =====
   let data = await chrome.storage.local.get(
     ['enabled', 'apiProvider', 'apiKeys', 'customModels', 'openaiEndpoint',
-     'displayMode', 'targetLang', 'subPosition', 'contextWindow']
+     'displayMode', 'targetLang', 'subPosition', 'contextWindow', 'subtitleFontSize', 'subtitleScale',
+     'originalSubtitleScale', 'translatedSubtitleScale']
   );
 
   if (data.apiProvider === undefined && data.enabled === undefined) {
@@ -195,7 +386,25 @@ document.addEventListener('DOMContentLoaded', async () => {
   elements.contextWindow.value = ctx;
   elements.contextValue.textContent = ctx;
 
+  const legacyScale = Number.isFinite(parseInt(data.subtitleScale, 10)) ? parseInt(data.subtitleScale, 10) : 100;
+  const splitScales = [data.originalSubtitleScale, data.translatedSubtitleScale]
+    .map((value) => parseInt(value, 10))
+    .filter(Number.isFinite);
+  const migratedScale = splitScales.length
+    ? Math.round((splitScales.reduce((sum, value) => sum + value, 0) / splitScales.length) / 5) * 5
+    : legacyScale;
+  const scale = Math.max(50, Math.min(150, migratedScale));
+  const migratedFontSize = Math.round(30 * scale / 100);
+  const fontSize = Number.isFinite(parseInt(data.subtitleFontSize, 10))
+    ? Math.max(12, Math.min(60, parseInt(data.subtitleFontSize, 10)))
+    : Math.max(12, Math.min(60, migratedFontSize));
+  elements.subtitleFontSize.value = fontSize;
+  elements.fontSizeValue.textContent = fontSize;
+
   refreshProviderFields();
+  refreshModeSummary();
+  refreshSubtitleStatus();
+  setInterval(refreshSubtitleStatus, 1000);
 
   // ===== 保存设置 =====
   document.getElementById('saveBtn').addEventListener('click', () => {
@@ -208,8 +417,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (tabs[0]) {
-          // 非 Netflix 页面没有 content script，会报 "Receiving end does not exist"
-          // 属正常情况，吞掉即可（下次进入 Netflix 时 bridge 会自己从 storage 读取）
+          // Netflix、Crunchyroll 与 ABEMA 页面都有 content script,能收到 updateSettings。
+          // 其他页面没有,会报 "Receiving end does not exist",属正常,吞掉即可
+          // (下次进入受支持站点时 bridge 会自己从 storage 读取)。
           chrome.tabs.sendMessage(tabs[0].id, { action: "updateSettings", settings })
             .catch(() => {});
         }

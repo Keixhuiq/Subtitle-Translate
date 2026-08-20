@@ -7,7 +7,7 @@
     h2 { margin-top: 0; color: #e50914; }
     .setting-group { margin-bottom: 12px; }
     label { display: block; margin-bottom: 4px; font-weight: bold; font-size: 13px; }
-    select, input[type="text"], input[type="password"], input[type="range"] {
+    select, input[type="text"], input[type="password"], input[type="range"], input[type="number"] {
       width: 100%; padding: 6px; box-sizing: border-box;
       background: #333; color: #fff; border: 1px solid #555; border-radius: 4px;
     }
@@ -25,6 +25,18 @@
       font-size: 10px; padding: 1px 6px; border-radius: 10px; margin-left: 6px;
       vertical-align: middle;
     }
+    details { border: 1px solid #333; border-radius: 4px; padding: 7px; margin-top: 7px; }
+    summary { cursor: pointer; color: #aaa; font-size: 12px; }
+    details select { margin-top: 8px; }
+    .mode-current { padding: 8px; background: #202020; border-left: 3px solid #e50914; font-size: 13px; }
+    .file-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 7px; }
+    .secondary-btn {
+      min-height: 34px; padding: 7px; background: #333; color: #eee;
+      border: 1px solid #555; border-radius: 4px; cursor: pointer;
+    }
+    .secondary-btn:hover:not(:disabled) { border-color: #e50914; }
+    .secondary-btn:disabled { opacity: .45; cursor: default; }
+    .file-status { min-height: 30px; margin-top: 7px; padding: 7px; background: #202020; color: #aaa; font-size: 11px; }
   </style>
 </head>
 <body>
@@ -80,12 +92,17 @@
   <div class="divider"></div>
 
   <div class="setting-group">
-    <label for="displayMode">显示模式</label>
-    <select id="displayMode">
-      <option value="overlay">双语替换（隐藏原字幕，自绘双语）</option>
-      <option value="below">原字幕下方（继承原字幕样式）</option>
-    </select>
-    <div class="hint">"原字幕下方"模式跟随 Netflix 字幕外观设置的字体/字号/颜色；原字幕贴底时译文自动翻到上方</div>
+    <label>字幕显示方式</label>
+    <div class="mode-current" id="modeCurrent">全自绘双语（推荐）</div>
+    <div class="hint">Netflix、Crunchyroll、ABEMA 和本地字幕统一使用全自绘双语。</div>
+    <details id="legacyModeDetails">
+      <summary>Netflix 旧版兼容模式</summary>
+      <select id="displayMode" aria-label="Netflix 旧版兼容模式">
+        <option value="overlay">关闭旧版兼容模式（全自绘双语）</option>
+        <option value="below">启用旧版：译文跟随原字幕</option>
+      </select>
+      <div class="hint">旧版模式仅用于 Netflix，不支持本地字幕和统一样式调节，后续版本将移除。</div>
+    </details>
   </div>
 
   <div class="setting-group">
@@ -97,7 +114,42 @@
   <div class="setting-group">
     <label for="subPosition">字幕位置 (底部距离: <span id="positionValue">10</span>%)</label>
     <input type="range" id="subPosition" min="5" max="50" value="10">
-    <div class="hint">仅"双语替换"模式生效；"原字幕下方"模式自动跟随原字幕位置</div>
+    <div class="hint">Netflix：双语替换模式下调整底部距离；Crunchyroll：调整普通底部对白的自绘字幕底部距离；ABEMA：调整文本型 WebVTT 双语字幕的底部距离。</div>
+  </div>
+
+  <div class="setting-group">
+    <label for="subtitleFontSize">字幕大小: <span id="fontSizeValue">30</span> px</label>
+    <input type="range" id="subtitleFontSize" min="12" max="60" step="1" value="30">
+    <div class="hint">使用固定 CSS 像素值，窗口大小和是否全屏不会改变字号；Netflix 旧版兼容模式不受影响。</div>
+  </div>
+
+  <div class="divider"></div>
+
+  <div class="setting-group" id="subtitleFileSection">
+    <label>字幕文件</label>
+    <input type="file" id="subtitleFileInput" accept=".srt,.vtt,.ass,.ssa,.ttml,.dfxp,.xml" hidden>
+    <div class="file-actions">
+      <button type="button" class="secondary-btn" id="importSubtitleBtn" disabled>导入本地字幕</button>
+      <button type="button" class="secondary-btn" id="clearSubtitleBtn" disabled>恢复网站字幕</button>
+    </div>
+    <label for="subtitleOffset" style="margin-top:9px;">本地字幕时间偏移: <span id="offsetValue">0.0</span> 秒</label>
+    <input type="range" id="subtitleOffset" min="-10" max="10" step="0.1" value="0" disabled>
+    <div class="file-actions">
+      <select id="exportKind" aria-label="下载字幕类型" disabled>
+        <option value="source">原文 SRT</option>
+        <option value="translated">译文 SRT</option>
+        <option value="bilingual" selected>双语 SRT</option>
+        <option value="original">原始文件</option>
+      </select>
+      <button type="button" class="secondary-btn" id="downloadSubtitleBtn" disabled>下载字幕</button>
+    </div>
+    <div class="file-status" id="subtitleFileStatus">请在 Netflix、Crunchyroll 或 ABEMA 播放页使用。</div>
+    <div class="hint">导入文件只在当前标签页有效；导入后隐藏网站字幕，并按视频时间轴全量预翻译。</div>
+  </div>
+
+  <div class="hint" style="margin: 10px 0; padding: 8px; background: #2a1a1a; border-radius: 4px; border-left: 3px solid #e50914;">
+    ⚠️ Crunchyroll：开关翻译或隐藏原字幕的状态变更后，需刷新播放页或切换剧集才能完全生效（播放初始化时已清空原字幕轨，当前这一集无法即时恢复原字幕）。
+    <br>⚠️ ABEMA：当前支持文本型 WebVTT；图片型字幕会显示“不支持”，不会把图片地址发送给翻译服务。
   </div>
 
   <button id="saveBtn">💾 保存设置</button>

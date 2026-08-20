@@ -37,6 +37,25 @@ function contextRadius() {
   const v = parseInt(settings?.contextWindow, 10);
   return (Number.isFinite(v) && v >= 0) ? v : DEFAULT_CONTEXT_RADIUS;
 }
+
+function subtitleScalePercent(source = settings) {
+  const unified = parseInt(source?.subtitleScale, 10);
+  const split = [source?.originalSubtitleScale, source?.translatedSubtitleScale]
+    .map((value) => parseInt(value, 10))
+    .filter(Number.isFinite);
+  const hasDifferentSplit = split.length > 0 &&
+    (!Number.isFinite(unified) || split.some((value) => value !== unified));
+  const value = hasDifferentSplit
+    ? split.reduce((sum, item) => sum + item, 0) / split.length
+    : (Number.isFinite(unified) ? unified : (split[0] || 100));
+  return Math.max(50, Math.min(150, Math.round(value / 5) * 5));
+}
+
+function subtitleFontSize(source = settings) {
+  const current = parseInt(source?.subtitleFontSize, 10);
+  if (Number.isFinite(current)) return Math.max(12, Math.min(60, current));
+  return Math.max(12, Math.min(60, Math.round(30 * subtitleScalePercent(source) / 100)));
+}
 const CONFIRM_ACTIVE_MS = 30000;
 const CONFIRM_COVERAGE = 0.8;
 const ACTIVE_GRACE_MS = 4000; // 短暂无字幕的宽限，超过才重置连续激活计时
@@ -45,6 +64,10 @@ let settings = null;            // null = 尚未加载完成
 let customSubContainer = null;
 let animFrameId = null;
 let currentVideoId = getVideoId();
+let manualTrackKey = null;
+let manualPreviousAutoTrackKey = null;
+let manualSubtitleOffset = 0;
+let lastManualRenderKey = '';
 
 let earlyMessages = [];         // settings 加载前缓冲的字幕消息
 
@@ -81,7 +104,11 @@ function cueKeyOf(cue) {
 }
 
 function isBelowMode() {
-  return settings?.displayMode === 'below';
+  return !manualTrackKey && settings?.displayMode === 'below';
+}
+
+function isManualMode() {
+  return !!manualTrackKey && TM.activeSourceTrackKey === manualTrackKey;
 }
 
 function getVideoId() {
@@ -368,6 +395,10 @@ const TM = {
     this.translations.clear();
     this.activeSourceTrackKey = null;
     this.anchorState = 'uncertain';
+    manualTrackKey = null;
+    manualPreviousAutoTrackKey = null;
+    manualSubtitleOffset = 0;
+    lastManualRenderKey = '';
     this.scheduler = new TranslationScheduler(this.generation);
     console.log(`[AI翻译] TrackManager 重置，generation=${this.generation}`);
   },
@@ -795,6 +826,77 @@ const TM = {
     return this.tracksBySource.get(this.activeSourceTrackKey) || null;
   },
 
+  importManualTrack(fileName, rawText) {
+    if (!globalThis.SubtitleFileUtils) throw new Error('字幕文件组件未加载');
+    const parsed = globalThis.SubtitleFileUtils.parse(rawText, fileName);
+    if (!parsed.cues.length) throw new Error('未识别到有效字幕，请检查文件格式和编码');
+
+    const previousAutoKey = manualPreviousAutoTrackKey;
+    if (manualTrackKey) this.removeManualTrack(false);
+    if (previousAutoKey && this.tracksBySource.has(previousAutoKey)) {
+      manualPreviousAutoTrackKey = previousAutoKey;
+    }
+    if (this.activeSourceTrackKey && !this.tracksBySource.get(this.activeSourceTrackKey)?.manual) {
+      manualPreviousAutoTrackKey = this.activeSourceTrackKey;
+    }
+
+    const fingerprint = this._fingerprint(parsed.cues);
+    const resourceKey = `manual:${hashStr(`${fileName}|${fingerprint}`)}`;
+    const sourceTrackKey = `${currentVideoId || 'novid'}:manual:${fingerprint}`;
+    const track = this._newTrack(resourceKey);
+    track.sourceTrackKey = sourceTrackKey;
+    track.identityFingerprint = fingerprint;
+    track.contentRevision = fingerprint;
+    track.cues = parsed.cues;
+    track.cueIndex = new Map(parsed.cues.map((cue) => [cueKeyOf(cue), cue]));
+    track.cueCount = parsed.cues.length;
+    track.status = 'confirmed';
+    track.readyToConfirm = true;
+    track.manual = true;
+    track.fileName = fileName || 'subtitle';
+    track.rawText = String(rawText || '');
+    track.originalFormat = parsed.format;
+    this._recomputeSpan(track);
+
+    this.tracksByResource.set(resourceKey, track);
+    this.tracksBySource.set(sourceTrackKey, track);
+    this.translations.set(sourceTrackKey, new Map());
+    this.activeSourceTrackKey = sourceTrackKey;
+    this.anchorState = 'certain';
+    manualTrackKey = sourceTrackKey;
+    manualSubtitleOffset = 0;
+    lastManualRenderKey = '';
+    clearCurrentDisplay();
+    if (settings?.enabled) {
+      injectHideStyle();
+      overlayHidden = true;
+      this._scheduleFullTranslation(track);
+      this.translateWindow(track, 0);
+    }
+    return track;
+  },
+
+  removeManualTrack(restoreAuto = true) {
+    if (!manualTrackKey) return;
+    const track = this.tracksBySource.get(manualTrackKey);
+    if (track) {
+      this.tracksByResource.delete(track.resourceKey);
+      this.translations.delete(manualTrackKey);
+    }
+    this.tracksBySource.delete(manualTrackKey);
+    manualTrackKey = null;
+    manualSubtitleOffset = 0;
+    lastManualRenderKey = '';
+    this.activeSourceTrackKey = restoreAuto && manualPreviousAutoTrackKey && this.tracksBySource.has(manualPreviousAutoTrackKey)
+      ? manualPreviousAutoTrackKey : null;
+    manualPreviousAutoTrackKey = null;
+    this.anchorState = this.activeSourceTrackKey ? 'certain' : 'uncertain';
+    clearCurrentDisplay();
+    document.getElementById('hide-netflix-subs-style')?.remove();
+    overlayHidden = false;
+    if (restoreAuto) onNativeMutation(true);
+  },
+
   // 是否存在 videoId 未就绪时建立的 novid 轨道
   hasNovidTracks() {
     for (const key of this.tracksBySource.keys()) {
@@ -842,7 +944,8 @@ const TM = {
 async function loadSettings() {
   let data = await chrome.storage.local.get(
     ['enabled', 'apiProvider', 'apiKeys', 'customModels', 'openaiEndpoint',
-     'displayMode', 'targetLang', 'subPosition', 'contextWindow', 'apiKey']
+     'displayMode', 'targetLang', 'subPosition', 'contextWindow', 'subtitleFontSize', 'subtitleScale',
+     'originalSubtitleScale', 'translatedSubtitleScale', 'apiKey']
   );
   if (data.apiProvider === undefined && data.enabled === undefined) {
     try {
@@ -873,9 +976,46 @@ loadSettings();
 let lastTargetLang = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === 'subtitleFileStatus') {
+    sendResponse(netflixSubtitleFileStatus());
+    return;
+  }
+  if (request.action === 'subtitleFileImport') {
+    try {
+      TM.importManualTrack(request.fileName, request.text);
+      sendResponse({ ok: true, status: netflixSubtitleFileStatus() });
+    } catch (e) {
+      sendResponse({ ok: false, error: e.message });
+    }
+    return;
+  }
+  if (request.action === 'subtitleFileSetOffset') {
+    if (!isManualMode()) {
+      sendResponse({ ok: false, error: '当前没有本地字幕轨' });
+      return;
+    }
+    manualSubtitleOffset = Math.max(-10, Math.min(10, Number(request.offset) || 0));
+    lastManualRenderKey = '';
+    sendResponse({ ok: true, status: netflixSubtitleFileStatus() });
+    return;
+  }
+  if (request.action === 'subtitleFileClear') {
+    TM.removeManualTrack(true);
+    sendResponse({ ok: true, status: netflixSubtitleFileStatus() });
+    return;
+  }
+  if (request.action === 'subtitleFileExport') {
+    try {
+      sendResponse(netflixExportSubtitle(request.kind));
+    } catch (e) {
+      sendResponse({ ok: false, error: e.message });
+    }
+    return;
+  }
   if (request.action === "updateSettings") {
     const prevTarget = settings?.targetLang;
     const prevDisplayMode = settings?.displayMode;
+    const prevFontSize = subtitleFontSize(settings);
     settings = request.settings;
     initializedVid = null;
 
@@ -899,6 +1039,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       overlayHidden = false;
       clearCurrentDisplay();
       onNativeMutation(true); // 强制按新模式重渲染当前字幕
+    }
+
+    if (prevFontSize !== subtitleFontSize(settings)) {
+      lastManualRenderKey = '';
+      if (isManualMode()) clearCurrentDisplay();
+      else onNativeMutation(true);
     }
 
     updateSubtitlePosition();
@@ -1122,10 +1268,16 @@ function init() {
 
   console.log('[AI翻译 bridge] 初始化... 模式:', isBelowMode() ? 'below' : 'overlay');
   createCustomContainer();
-  // overlay 模式不在 init 隐藏原字幕——等自绘首次成功渲染后才隐藏（故障保护）。
-  // 这样数据层异常/轨道未成熟时，原生字幕仍可见，不会原文译文一起消失。
-  document.getElementById('hide-netflix-subs-style')?.remove();
-  overlayHidden = false;
+  // 自动轨在首次成功自绘后才隐藏原字幕；手动轨必须从导入起持续隐藏网站字幕，
+  // 否则保存设置触发重新初始化时会短暂出现两套字幕。
+  if (isManualMode()) {
+    injectHideStyle();
+    overlayHidden = true;
+    lastManualRenderKey = '';
+  } else {
+    document.getElementById('hide-netflix-subs-style')?.remove();
+    overlayHidden = false;
+  }
   noActiveSince = 0;
   startTimeSync();
   startNativeObserver();
@@ -1190,6 +1342,28 @@ function clearCurrentDisplay() {
   if (customSubContainer) customSubContainer.innerHTML = '';
 }
 
+function findActiveCues(track, time) {
+  if (!track || !track.cues.length) return [];
+  return track.cues.filter((cue) => time >= cue.start - 0.08 && time <= cue.end + 0.08).slice(0, 8);
+}
+
+function renderManualTrackAt(track, time) {
+  const cues = findActiveCues(track, time);
+  if (!cues.length) {
+    if (lastManualRenderKey) clearCurrentDisplay();
+    lastManualRenderKey = '';
+    return;
+  }
+  const translations = cues.map((cue) => TM.getTranslation(track.sourceTrackKey, settings.targetLang, cue) || '...');
+  const renderKey = `${cues.map(cueKeyOf).join(',')}|${translations.join('\n')}|${subtitleFontSize()}|${settings?.subPosition || 10}`;
+  if (renderKey === lastManualRenderKey) return;
+  lastManualRenderKey = renderKey;
+  displayedCueKey = cues.map(cueKeyOf).join(',');
+  displayedTrackKey = track.sourceTrackKey;
+  displayedNativeText = cues.map((cue) => cue.text).join('\n');
+  renderSubtitles(displayedNativeText, translations.join('\n'));
+}
+
 function startTimeSync() {
   if (animFrameId) cancelAnimationFrame(animFrameId);
 
@@ -1207,6 +1381,7 @@ function startTimeSync() {
 
     if (video && settings) {
       const t = video.currentTime;
+      const timelineTime = isManualMode() ? t + manualSubtitleOffset : t;
       const playing = !video.paused && !video.ended;
 
       updateActiveTiming(playing, dtMs, t);
@@ -1214,14 +1389,16 @@ function startTimeSync() {
       const track = TM.getActiveTrack();
       if (track && track.cues.length > 0) {
         // 保当前窗口（urgent）：修复快进/切轨后当前 cue 未翻时的 ⏳
-        TM.translateWindow(track, t);
+        TM.translateWindow(track, timelineTime);
         TM._markReady(track);
         TM.confirm(track);
         if (track.status === 'confirmed') TM._fillBulkQueue(track, settings.targetLang);
       }
 
+      if (isManualMode()) {
+        renderManualTrackAt(track, timelineTime);
       // overlay 故障保护（below 模式 hide/restore 内部 no-op）：
-      if (!isBelowMode()) {
+      } else if (!isBelowMode()) {
         // 维护「持续无激活轨」计时
         if (track) {
           noActiveSince = 0;
@@ -1248,12 +1425,16 @@ function startTimeSync() {
       // 原生字幕节点健康检查（每 500ms）：被 Netflix 替换则重绑 observer —— 时钟 fallback 的结构判据
       if (now - lastNodeCheckAt > 500) {
         lastNodeCheckAt = now;
-        ensureNativeObserverBound();
-        maybeTimelineFallback(playing, t, track);
+        if (!isManualMode()) {
+          ensureNativeObserverBound();
+          maybeTimelineFallback(playing, t, track);
+        }
       }
 
-      if (isBelowMode()) positionBelowNative();
-      else positionOverlayOnNative();
+      if (!isManualMode()) {
+        if (isBelowMode()) positionBelowNative();
+        else positionOverlayOnNative();
+      }
     }
     animFrameId = requestAnimationFrame(tick);
   }
@@ -1382,6 +1563,7 @@ function ensureNativeObserverBound() {
 // 主时钟：原生字幕出现→显示译文；清空→清显示。译文与原字幕帧级对齐。
 // force=true：轨道成熟后强制重新处理当前文本（绕过 lastNativeText 短路）
 function onNativeMutation(force = false) {
+  if (isManualMode()) return;
   const node = nativeObserverBoundNode || document.querySelector('.player-timedtext');
   if (!node) return;
   const nativeText = normText(node.innerText);
@@ -1606,6 +1788,7 @@ let cachedNativeStyle = null;
 let cachedStyleAt = 0;
 
 function getNativeTextStyle() {
+  if (isManualMode()) return null;
   const container = document.querySelector('.player-timedtext-text-container');
   if (container) {
     try {
@@ -1643,7 +1826,9 @@ function getNativeTextStyle() {
 
 function applyTextStyle(div, ns, { color } = {}) {
   div.style.fontFamily = ns.fontFamily;
-  div.style.fontSize = ns.fontSize;
+  div.style.fontSize = isBelowMode()
+    ? `${Math.max(10, parseFloat(ns.fontSize))}px`
+    : `${subtitleFontSize()}px`;
   div.style.fontWeight = ns.fontWeight;
   div.style.textShadow = ns.textShadow;
   div.style.color = color || ns.color;
@@ -1660,20 +1845,23 @@ function renderSubtitles(original, translated) {
   if (ns) {
     applyTextStyle(transDiv, ns, below ? {} : { color: '#ffcc00' });
   } else {
-    transDiv.style.cssText = 'font-size: 24px; color: #ffcc00; font-weight: bold;';
+    const fontSize = below ? 24 : subtitleFontSize();
+    transDiv.style.cssText = `font-size: ${fontSize}px; color: #ffcc00; font-weight: bold;`;
   }
-  if (!below) transDiv.style.marginBottom = '5px';
-  customSubContainer.appendChild(transDiv);
-
-  if (!below) {
+  if (below) {
+    customSubContainer.appendChild(transDiv);
+    positionBelowNative();
+  } else {
     const origDiv = document.createElement('div');
     origDiv.textContent = original;
     if (ns) applyTextStyle(origDiv, ns);
-    else origDiv.style.cssText = 'font-size: 18px; color: #ffffff;';
+    else {
+      origDiv.style.cssText = `font-size: ${subtitleFontSize()}px; color: #ffffff;`;
+    }
     customSubContainer.appendChild(origDiv);
+    transDiv.style.marginTop = '5px';
+    customSubContainer.appendChild(transDiv);
     positionOverlayOnNative();
-  } else {
-    positionBelowNative();
   }
 
   // 自绘成功写入非空内容（含「原文 + ⏳」也算成功，不等译文完成）：
@@ -1757,6 +1945,11 @@ let lastOverlayAnchorAt = 0;
 
 function positionOverlayOnNative() {
   if (!customSubContainer || !customSubContainer.isConnected) return;
+  if (isManualMode()) {
+    customSubContainer.style.top = 'auto';
+    customSubContainer.style.bottom = `${parseInt(settings?.subPosition, 10) || 10}%`;
+    return;
+  }
   const parent = customSubContainer.parentElement;
   if (!parent) return;
   const native = document.querySelector('.player-timedtext-text-container');
@@ -1775,6 +1968,48 @@ function positionOverlayOnNative() {
     customSubContainer.style.top = 'auto';
     customSubContainer.style.bottom = `${parseInt(settings?.subPosition, 10) || 10}%`;
   }
+}
+
+function netflixSubtitleFileStatus() {
+  const track = TM.getActiveTrack();
+  const progress = track?.sourceTrackKey ? TM.progressFor(track.sourceTrackKey, settings?.targetLang || 'zh') : null;
+  return {
+    ok: true,
+    supported: true,
+    platform: 'Netflix',
+    enabled: !!settings?.enabled,
+    hasTrack: !!track,
+    manual: !!track?.manual,
+    fileName: track?.fileName || '',
+    format: track?.originalFormat || '网络字幕',
+    cueCount: track?.cues?.length || 0,
+    translated: progress?.done || 0,
+    total: progress?.total || track?.cues?.length || 0,
+    offset: manualSubtitleOffset,
+    canExportOriginal: !!track?.rawText
+  };
+}
+
+function netflixExportSubtitle(kind) {
+  const track = TM.getActiveTrack();
+  if (!track) throw new Error('尚未加载字幕轨道');
+  const exportKind = kind || 'bilingual';
+  const progress = TM.progressFor(track.sourceTrackKey, settings?.targetLang || 'zh');
+  if ((exportKind === 'translated' || exportKind === 'bilingual') && progress && progress.done < progress.total) {
+    throw new Error(`翻译尚未完成（${progress.done}/${progress.total}），请完成后再导出`);
+  }
+  const base = globalThis.SubtitleFileUtils.baseName(track.fileName || document.title || currentVideoId || 'netflix-subtitle');
+  if (exportKind === 'original') {
+    if (!track.rawText) throw new Error('当前网站轨道没有可直接下载的原始文件，请导出原文 SRT');
+    const extension = track.originalFormat === 'ttml' ? 'ttml' : (track.originalFormat || 'txt');
+    return { ok: true, text: track.rawText, mime: 'text/plain;charset=utf-8', fileName: `${base}-original.${extension}` };
+  }
+  const text = globalThis.SubtitleFileUtils.toSrt(
+    track.cues,
+    (cue) => TM.getTranslation(track.sourceTrackKey, settings?.targetLang || 'zh', cue),
+    exportKind
+  );
+  return { ok: true, text, mime: 'application/x-subrip;charset=utf-8', fileName: `${base}-${exportKind}.srt` };
 }
 
 // ========== 进度 UI（按激活轨统计） ==========
